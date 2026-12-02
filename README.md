@@ -5,6 +5,8 @@ Servidor web "Hello, World!" escrito em Assembly x86-64 para Linux, **sem libc**
 - **epoll + threads**: cada thread (criada com `clone`) tem seu próprio event loop `epoll`; o socket de escuta é compartilhado com `EPOLLEXCLUSIVE`.
 - **Sockets não bloqueantes**: conexões lentas ou ociosas não prendem threads.
 - **Requisições fragmentadas**: o fim do cabeçalho (`\r\n\r\n`) é detectado mesmo quando chega em vários pacotes.
+- **Fechamento limpo**: depois de responder, o servidor espera o cliente fechar a conexão, para a resposta não se perder num RST.
+- **Sem fds, sem pânico**: se os file descriptors acabarem, as threads pausam o `accept` por 100 ms em vez de girar a 100% de CPU.
 - **Hot reload** em desenvolvimento: recompila e reinicia ao salvar, e o navegador recarrega sozinho.
 
 Binário final com cerca de 12 KB.
@@ -46,6 +48,6 @@ A build de desenvolvimento fica em `.dev/` e inclui um pequeno script de live re
 
 ## Limitações
 
-- Sem tempo limite para conexões ociosas: elas ficam abertas indefinidamente.
+- Sem tempo limite: uma conexão ociosa, ou que não fecha depois de receber a resposta, fica aberta indefinidamente e ocupa um file descriptor.
 - Sem keep-alive: cada requisição abre e fecha uma conexão.
-- Responde a mesma página para qualquer método e caminho.
+- Responde a mesma página para qualquer método e caminho (`HEAD` recebe só os cabeçalhos).
