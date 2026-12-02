@@ -1,0 +1,5 @@
+# binários gerados
+server
+*.o
+# build de desenvolvimento do dev.sh
+.dev/

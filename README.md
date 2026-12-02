@@ -1,0 +1,51 @@
+# Servidor HTTP em Assembly x86-64
+
+Servidor web "Hello, World!" escrito em Assembly x86-64 para Linux, **sem libc**: só syscalls diretas ao kernel.
+
+- **epoll + threads**: cada thread (criada com `clone`) tem seu próprio event loop `epoll`; o socket de escuta é compartilhado com `EPOLLEXCLUSIVE`.
+- **Sockets não bloqueantes**: conexões lentas ou ociosas não prendem threads.
+- **Requisições fragmentadas**: o fim do cabeçalho (`\r\n\r\n`) é detectado mesmo quando chega em vários pacotes.
+- **Hot reload** em desenvolvimento: recompila e reinicia ao salvar, e o navegador recarrega sozinho.
+
+Binário final com cerca de 12 KB.
+
+## Requisitos
+
+Linux x86-64 com GNU binutils (`as` e `ld`). No Debian/Ubuntu: `sudo apt install binutils`.
+
+## Compilar e rodar
+
+```sh
+./build.sh          # porta 80, 4 threads
+sudo ./server
+```
+
+Abra http://localhost/ no navegador.
+
+Sem root, use uma porta acima de 1024:
+
+```sh
+PORT=8080 THREADS=8 ./build.sh
+./server
+```
+
+Outra opção é permitir que o binário use portas baixas: `sudo setcap cap_net_bind_service=+ep ./server`.
+
+## Desenvolvimento (hot reload)
+
+```sh
+./dev.sh            # porta 8080
+```
+
+Edite e salve o `server.s`:
+
+- se compilar, o servidor é reiniciado e a aba do navegador recarrega sozinha;
+- se não compilar, o erro aparece no terminal e a versão anterior continua no ar.
+
+A build de desenvolvimento fica em `.dev/` e inclui um pequeno script de live reload no HTML. A build de produção (`./build.sh`) não inclui esse script.
+
+## Limitações
+
+- Sem tempo limite para conexões ociosas: elas ficam abertas indefinidamente.
+- Sem keep-alive: cada requisição abre e fecha uma conexão.
+- Responde a mesma página para qualquer método e caminho.
