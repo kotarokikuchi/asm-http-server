@@ -16,6 +16,7 @@ cd "$(dirname "$0")"
 
 PORT=${PORT:-8080}
 THREADS=${THREADS:-4}
+TIMEOUT=${TIMEOUT:-10}
 SRC=server.s
 OUT=.dev
 BIN=$OUT/server
@@ -26,7 +27,7 @@ mkdir -p "$OUT"
 log() { printf '\033[36m[dev %s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*"; }
 
 build() {
-    as --defsym PORT="$PORT" --defsym THREADS="$THREADS" --defsym DEV=1 \
+    as --defsym PORT="$PORT" --defsym THREADS="$THREADS" --defsym TIMEOUT="$TIMEOUT" --defsym DEV=1 \
         "$SRC" -o "$OUT/server.o" && ld "$OUT/server.o" -o "$OUT/server.new"
 }
 

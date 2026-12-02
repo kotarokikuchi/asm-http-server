@@ -16,11 +16,16 @@
 #   - Depois de responder fazemos shutdown(SHUT_WR) e só damos close() quando
 #     o cliente fecha o lado dele: fechar com dados não lidos geraria RST e
 #     o cliente poderia perder a resposta.
+#   - Tempo limite: a requisição completa tem que chegar em até TIMEOUT
+#     segundos após a conexão, e o cliente tem mais TIMEOUT segundos para
+#     fechar depois da resposta. Quem estoura o prazo é fechado. Cada thread
+#     mantém suas conexões numa lista ordenada por prazo (a mais antiga na
+#     frente), então só precisa olhar a primeira.
 #   - Se os file descriptors acabarem (EMFILE), a thread para de escutar por
 #     ACCEPT_RETRY_MS em vez de girar em falso no epoll_wait.
 #
 # Build:  as server.s -o server.o && ld server.o -o server
-# Opções: as --defsym PORT=8080 --defsym THREADS=8 server.s -o server.o
+# Opções: as --defsym PORT=8080 --defsym THREADS=8 --defsym TIMEOUT=10 server.s -o server.o
 #         --defsym DEV=1  inclui script de live reload no HTML (usado pelo dev.sh)
 
         .intel_syntax noprefix
@@ -37,6 +42,7 @@
         .set SYS_LISTEN,        50
         .set SYS_SETSOCKOPT,    54
         .set SYS_CLONE,         56
+        .set SYS_CLOCK_GETTIME, 228
         .set SYS_EXIT_GROUP,    231   # encerra TODAS as threads do processo
         .set SYS_EPOLL_WAIT,    232
         .set SYS_EPOLL_CTL,     233
@@ -58,6 +64,7 @@
         .set EADDRINUSE,     98
         .set ECONNABORTED,   103
         .set RLIMIT_NOFILE,  7
+        .set CLOCK_MONOTONIC, 1
 
         # epoll
         .set EPOLL_CTL_ADD,  1
@@ -87,17 +94,26 @@
 
         # Layout do frame de cada worker (na pilha da thread):
         #   [rsp + 0]           epoll_event temporário p/ epoll_ctl (12 bytes)
+        #   [rsp + LIST_HEAD]   fd da conexão com o prazo mais próximo (-1 = lista vazia)
+        #   [rsp + LIST_TAIL]   fd da conexão com o prazo mais distante
+        #   [rsp + NOW_OFF]     struct timespec: relógio lido após cada epoll_wait
         #   [rsp + EVENTS_OFF]  vetor de eventos do epoll_wait
         #   [rsp + BUF_OFF]     buffer de leitura
-        .set EVENTS_OFF,     16
+        .set LIST_HEAD,      12
+        .set LIST_TAIL,      16
+        .set NOW_OFF,        24
+        .set EVENTS_OFF,     40
         .set BUF_OFF,        EVENTS_OFF + MAX_EVENTS * EVENT_SIZE
         .set FRAME_SIZE,     BUF_OFF + BUF_SIZE
 
-        # Estado por conexão, indexado pelo número do fd (STATE_SIZE bytes cada):
-        #   [+0] últimos 4 bytes recebidos (janela para achar "\r\n\r\n")
-        #   [+4] 4 primeiros bytes da requisição (o método), ou DRAINING
+        # Estado por conexão, indexado pelo número do fd (32 bytes cada):
         .set MAX_FDS,        1048576
-        .set STATE_SIZE,     8
+        .set STATE_SHIFT,    5            # log2 do tamanho de cada entrada
+        .set ST_WINDOW,      0    # últimos 4 bytes recebidos (janela para achar "\r\n\r\n")
+        .set ST_METHOD,      4    # 4 primeiros bytes da requisição (o método), ou DRAINING
+        .set ST_DEADLINE,    8    # prazo: segundo (CLOCK_MONOTONIC) em que a conexão expira
+        .set ST_NEXT,        12   # fd seguinte na lista de prazos da thread (-1 = fim)
+        .set ST_PREV,        16   # fd anterior na lista (-1 = início)
         .set DRAINING,       -1       # já respondemos: só descartamos o que chegar
         .set METHOD_HEAD,    0x48454144   # "HEAD"
 
@@ -114,6 +130,14 @@
 
         .if (PORT < 1) || (PORT > 65535)
         .error "PORT deve estar entre 1 e 65535"
+        .endif
+
+        .ifndef TIMEOUT
+        .set TIMEOUT, 10                  # segundos
+        .endif
+
+        .if (TIMEOUT < 1) || (TIMEOUT > 86400)
+        .error "TIMEOUT deve estar entre 1 e 86400 segundos"
         .endif
 
         .if THREADS < 1
@@ -215,13 +239,66 @@ msg_err_end:
 
 # =====================================================================
         .section .bss
-        # Estado de cada conexão (ver STATE_SIZE). Cada fd pertence a uma
+        # Estado de cada conexão (ver ST_*). Cada fd pertence a uma
         # única thread: sem disputa.
         # (.bss não ocupa espaço no binário; páginas só são alocadas quando usadas)
-        .lcomm conn_state, MAX_FDS * STATE_SIZE
+        .lcomm conn_state, MAX_FDS << STATE_SHIFT
 
 # =====================================================================
         .section .text
+
+# reg = endereço do estado da conexão fd (registrador de 64 bits). Usa r11.
+        .macro STATE_PTR reg, fd
+        mov     r11, \fd
+        shl     r11, STATE_SHIFT
+        lea     \reg, [rip + conn_state]
+        add     \reg, r11
+        .endm
+
+# Tira da lista de prazos a conexão cujo estado está em rdi.
+# Usa rax, rcx, rdx, r11.
+        .macro LIST_REMOVE
+        mov     eax, dword ptr [rdi + ST_PREV]
+        mov     ecx, dword ptr [rdi + ST_NEXT]
+        cmp     eax, -1
+        jne     101f
+        mov     dword ptr [rsp + LIST_HEAD], ecx    # era a primeira
+        jmp     102f
+101:
+        STATE_PTR rdx, rax
+        mov     dword ptr [rdx + ST_NEXT], ecx
+102:
+        cmp     ecx, -1
+        jne     103f
+        mov     dword ptr [rsp + LIST_TAIL], eax    # era a última
+        jmp     104f
+103:
+        STATE_PTR rdx, rcx
+        mov     dword ptr [rdx + ST_PREV], eax
+104:
+        .endm
+
+# Põe a conexão r13 (estado em rdi) no fim da lista, com prazo = agora + TIMEOUT.
+# Como o relógio só anda para frente, a lista fica sempre ordenada por prazo.
+# Usa rax, rdx, r11.
+        .macro LIST_APPEND
+        mov     eax, dword ptr [rsp + NOW_OFF]
+        add     eax, TIMEOUT
+        mov     dword ptr [rdi + ST_DEADLINE], eax
+        mov     eax, dword ptr [rsp + LIST_TAIL]
+        mov     dword ptr [rdi + ST_PREV], eax
+        mov     dword ptr [rdi + ST_NEXT], -1
+        cmp     eax, -1
+        jne     105f
+        mov     dword ptr [rsp + LIST_HEAD], r13d   # lista estava vazia
+        jmp     106f
+105:
+        STATE_PTR rdx, rax
+        mov     dword ptr [rdx + ST_NEXT], r13d
+106:
+        mov     dword ptr [rsp + LIST_TAIL], r13d
+        .endm
+
         .globl _start
 
 _start:
@@ -331,6 +408,8 @@ spawn_loop:
 worker:
         sub     rsp, FRAME_SIZE
         xor     ebp, ebp
+        mov     dword ptr [rsp + LIST_HEAD], -1
+        mov     dword ptr [rsp + LIST_TAIL], -1
 
         # epoll_create1(0)
         mov     eax, SYS_EPOLL_CREATE1
@@ -353,20 +432,42 @@ worker:
         js      fail
 
 event_loop:
-        # epoll_wait(ep, events, MAX_EVENTS, timeout)
-        # timeout = -1 (espera para sempre); se paramos de escutar por falta
-        # de fds, acorda após ACCEPT_RETRY_MS para tentar de novo.
+        # epoll_wait(ep, events, MAX_EVENTS, timeout em ms)
+        # timeout = -1 (espera para sempre) se não houver conexões; senão,
+        # o tempo até o prazo mais próximo (o da primeira da lista).
         mov     r10, -1
-        test    ebp, ebp
-        jz      1f
-        mov     r10d, ACCEPT_RETRY_MS
+        mov     eax, dword ptr [rsp + LIST_HEAD]
+        cmp     eax, -1
+        je      1f
+        STATE_PTR rdx, rax
+        mov     r10d, dword ptr [rdx + ST_DEADLINE]
+        sub     r10d, dword ptr [rsp + NOW_OFF]
+        cmp     r10d, 1
+        jge     3f
+        mov     r10d, 1
+3:
+        imul    r10d, r10d, 1000
 1:
+        # Se paramos de escutar por falta de fds, acorda no máximo após
+        # ACCEPT_RETRY_MS (comparação sem sinal: -1 conta como "infinito").
+        test    ebp, ebp
+        jz      2f
+        cmp     r10d, ACCEPT_RETRY_MS
+        jbe     2f
+        mov     r10d, ACCEPT_RETRY_MS
+2:
         mov     eax, SYS_EPOLL_WAIT
         mov     rdi, r15
         lea     rsi, [rsp + EVENTS_OFF]
         mov     edx, MAX_EVENTS
         syscall
         mov     r14, rax
+
+        # clock_gettime(CLOCK_MONOTONIC, &now): uma leitura por volta do loop
+        mov     eax, SYS_CLOCK_GETTIME
+        mov     edi, CLOCK_MONOTONIC
+        lea     rsi, [rsp + NOW_OFF]
+        syscall
 
         test    ebp, ebp
         jz      2f
@@ -385,7 +486,7 @@ event_loop:
         xor     ebp, ebp
 2:
         test    r14, r14
-        jle     event_loop                  # EINTR / timeout: espera de novo
+        jle     expire                      # EINTR / timeout: nenhum evento
         lea     rbx, [rsp + EVENTS_OFF]
 
 next_event:
@@ -398,7 +499,22 @@ event_done:
         add     rbx, EVENT_SIZE
         dec     r14
         jnz     next_event
-        jmp     event_loop
+
+# ---- fecha as conexões com prazo vencido (sempre as primeiras da lista) ----
+expire:
+        mov     eax, dword ptr [rsp + LIST_HEAD]
+        cmp     eax, -1
+        je      event_loop
+        mov     r13d, eax
+        STATE_PTR rdi, r13
+        mov     eax, dword ptr [rdi + ST_DEADLINE]
+        cmp     eax, dword ptr [rsp + NOW_OFF]
+        jg      event_loop                  # a mais antiga ainda está no prazo
+        LIST_REMOVE
+        mov     eax, SYS_CLOSE
+        mov     rdi, r13
+        syscall
+        jmp     expire
 
 # ---- nova(s) conexão(ões): aceita até a fila esvaziar (EAGAIN) ----
 do_accept:
@@ -416,8 +532,8 @@ do_accept:
         cmp     r13, MAX_FDS                # fora da tabela de estado: recusa
         jae     close_new
 
-        lea     rax, [rip + conn_state]
-        mov     qword ptr [rax + r13 * STATE_SIZE], 0
+        STATE_PTR rax, r13
+        mov     qword ptr [rax], 0          # zera janela e método
 
         # epoll_ctl(ep, ADD, client, {EPOLLIN | EPOLLRDHUP, data = client})
         mov     dword ptr [rsp], EPOLLIN | EPOLLRDHUP
@@ -429,7 +545,10 @@ do_accept:
         mov     r10, rsp
         syscall
         test    rax, rax
-        jns     do_accept
+        js      close_new
+        STATE_PTR rdi, r13
+        LIST_APPEND                         # começa a contar o prazo da requisição
+        jmp     do_accept
 close_new:
         mov     eax, SYS_CLOSE
         mov     rdi, r13
@@ -469,9 +588,8 @@ handle_client:
         test    rax, rax
         jle     close_client                # 0 = cliente fechou; < 0 = erro
 
-        lea     rdi, [rip + conn_state]
-        lea     rdi, [rdi + r13 * STATE_SIZE]    # rdi = estado desta conexão
-        mov     r8d, dword ptr [rdi + 4]
+        STATE_PTR rdi, r13                  # rdi = estado desta conexão
+        mov     r8d, dword ptr [rdi + ST_METHOD]
         cmp     r8d, DRAINING
         je      event_done                  # já respondida: descarta o que chegou
 
@@ -481,7 +599,7 @@ handle_client:
         # quando o byte mais alto é preenchido).
         lea     rsi, [rsp + BUF_OFF]
         mov     rcx, rax
-        mov     edx, dword ptr [rdi]
+        mov     edx, dword ptr [rdi + ST_WINDOW]
 scan:
         mov     al, byte ptr [rsi]
         shl     edx, 8
@@ -496,12 +614,12 @@ scan:
         inc     rsi
         dec     rcx
         jnz     scan
-        mov     dword ptr [rdi], edx        # requisição incompleta: guarda e espera
-        mov     dword ptr [rdi + 4], r8d
+        mov     dword ptr [rdi + ST_WINDOW], edx    # requisição incompleta: guarda e espera
+        mov     dword ptr [rdi + ST_METHOD], r8d
         jmp     event_done
 
 request_complete:
-        mov     dword ptr [rdi + 4], DRAINING
+        mov     dword ptr [rdi + ST_METHOD], DRAINING
 
         # HEAD recebe só os cabeçalhos; qualquer outro método, a página.
         mov     edx, RESPONSE_LEN
@@ -530,9 +648,17 @@ request_complete:
         mov     esi, SHUT_WR
         syscall
         test    rax, rax
-        jns     event_done
+        js      close_client
+
+        # Novo prazo, agora para o cliente fechar: vai para o fim da lista.
+        STATE_PTR rdi, r13
+        LIST_REMOVE
+        LIST_APPEND
+        jmp     event_done
 
 close_client:
+        STATE_PTR rdi, r13
+        LIST_REMOVE
         # close() também remove o fd da epoll automaticamente
         mov     eax, SYS_CLOSE
         mov     rdi, r13
