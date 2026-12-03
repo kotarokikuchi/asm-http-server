@@ -13,16 +13,20 @@
 #   - O fim da requisição (\r\n\r\n) é detectado mesmo que chegue em vários
 #     pedaços: guardamos os últimos 4 bytes recebidos de cada fd.
 #   - HEAD recebe só os cabeçalhos (guardamos também os 4 primeiros bytes).
-#   - Keep-alive: requisições GET/HEAD sem corpo mantêm a conexão aberta
-#     para a próxima requisição (padrão no HTTP/1.1; no HTTP/1.0 só com
-#     "Connection: keep-alive"). Várias requisições no mesmo pacote
-#     (pipelining) são respondidas em sequência.
-#   - Nos outros casos ("Connection: close", HTTP/1.0, métodos com corpo)
+#   - Corpo da requisição: é lido e descartado, seja com "Content-Length"
+#     ou com "Transfer-Encoding: chunked"; a resposta sai quando o corpo
+#     termina. "Expect: 100-continue" recebe "100 Continue". Corpo
+#     malformado (tamanho inválido etc.) recebe "400 Bad Request".
+#   - Keep-alive: a conexão fica aberta para a próxima requisição (padrão
+#     no HTTP/1.1; no HTTP/1.0 só com "Connection: keep-alive"). Várias
+#     requisições no mesmo pacote (pipelining) são respondidas em sequência.
+#   - Nos outros casos ("Connection: close", HTTP/1.0, erro 400/408)
 #     respondemos, fazemos shutdown(SHUT_WR) e só damos close() quando o
 #     cliente fecha o lado dele: fechar com dados não lidos geraria RST e o
 #     cliente poderia perder a resposta.
-#   - Tempo limite: cada requisição completa tem que chegar em até TIMEOUT
-#     segundos (contados da conexão ou da resposta anterior), e o cliente
+#   - Tempo limite: os cabeçalhos de cada requisição têm que chegar em até
+#     TIMEOUT segundos (contados da conexão ou da resposta anterior); durante
+#     o corpo, o prazo é renovado a cada leitura. O cliente
 #     tem TIMEOUT segundos para fechar depois de uma resposta com
 #     "Connection: close". Quem estoura o prazo com uma requisição pela
 #     metade recebe "408 Request Timeout"; conexões que não mandaram nada
@@ -123,35 +127,61 @@
         .set BUF_OFF,        EVENTS_OFF + MAX_EVENTS * EVENT_SIZE
         .set FRAME_SIZE,     BUF_OFF + BUF_SIZE
 
-        # Estado por conexão, indexado pelo número do fd (32 bytes cada):
+        # Estado por conexão, indexado pelo número do fd (64 bytes cada):
         .set MAX_FDS,        1048576
-        .set STATE_SHIFT,    5            # log2 do tamanho de cada entrada
+        .set STATE_SHIFT,    6            # log2 do tamanho de cada entrada
         .set ST_WINDOW,      0    # últimos 8 bytes recebidos, em minúsculas (janela deslizante)
-        .set ST_METHOD,      8    # 4 primeiros bytes da requisição (o método), ou DRAINING
-        .set ST_FLAGS,       12   # F_*: o que já vimos nos cabeçalhos desta requisição
-        .set ST_DEADLINE,    16   # prazo: segundo (CLOCK_MONOTONIC) em que a conexão expira
-        .set ST_NEXT,        20   # fd seguinte na lista de prazos da thread (-1 = fim)
-        .set ST_PREV,        24   # fd anterior na lista (-1 = início)
+        .set ST_WINDOW_HI,   8    # os 8 bytes anteriores a esses (a janela tem 16 no total)
+        .set ST_METHOD,      16   # 4 primeiros bytes da requisição (o método), ou DRAINING
+        .set ST_FLAGS,       20   # F_*: o que já vimos nos cabeçalhos desta requisição
+        .set ST_REMAIN,      24   # bytes de corpo (ou do chunk atual) que faltam chegar
+        .set ST_PHASE,       32   # PH_*: em que parte da requisição estamos
+        .set ST_DEADLINE,    36   # prazo: segundo (CLOCK_MONOTONIC) em que a conexão expira
+        .set ST_NEXT,        40   # fd seguinte na lista de prazos da thread (-1 = fim)
+        .set ST_PREV,        44   # fd anterior na lista (-1 = início)
         .set DRAINING,       -1       # já respondemos: só descartamos o que chegar
 
-        .set F_LINE1,        1    # a primeira linha (método, caminho, versão) já terminou
-        .set F_V10,          2    # HTTP/1.0: fecha, a menos que peça keep-alive
-        .set F_C1,           4    # a linha atual começa com "connect"
-        .set F_CONN,         8    # estamos no valor de um cabeçalho "Connection:"
-        .set F_CLOSE,        16   # "Connection: close"
-        .set F_KA,           32   # "Connection: keep-alive"
-        .set F_BODY,         64   # tem "Content-Length": a requisição traz corpo
+        .set F_LINE1,        1      # a primeira linha (método, caminho, versão) já terminou
+        .set F_V10,          2      # HTTP/1.0: fecha, a menos que peça keep-alive
+        .set F_VCONN,        4      # estamos no valor de um cabeçalho "Connection:"
+        .set F_VLEN,         8      # estamos no valor de "Content-Length:"
+        .set F_VTE,          16     # estamos no valor de "Transfer-Encoding:"
+        .set F_CLOSE,        32     # "Connection: close"
+        .set F_KA,           64     # "Connection: keep-alive"
+        .set F_CL,           128    # tem "Content-Length"
+        .set F_LENDIGIT,     256    # o Content-Length tem ao menos um dígito
+        .set F_TE,           512    # tem "Transfer-Encoding"
+        .set F_CHUNKED,      1024   # ...e ele é "chunked"
+        .set F_T1,           2048   # a linha atual começa com "transfe"
+        .set F_EXPECT,       4096   # tem "Expect:" (100-continue)
+        .set F_BAD,          8192   # cabeçalho de corpo inválido: responde 400
+        .set F_CHDIGIT,      16384  # o tamanho do chunk atual tem ao menos um dígito
+        .set F_IN_VALUE,     F_VCONN | F_VLEN | F_VTE
+
+        # Fases de uma requisição
+        .set PH_HEADERS,     0    # lendo a primeira linha e os cabeçalhos
+        .set PH_BODY,        1    # pulando ST_REMAIN bytes de corpo (Content-Length)
+        .set PH_CH_SIZE,     2    # chunked: lendo o tamanho (hexadecimal) do chunk
+        .set PH_CH_EXT,      3    # chunked: ignorando o resto da linha do tamanho
+        .set PH_CH_DATA,     4    # chunked: pulando ST_REMAIN bytes do chunk
+        .set PH_CH_DATA_END, 5    # chunked: o "\r\n" depois dos dados do chunk
+        .set PH_TRAILERS,    6    # chunked: depois do chunk 0, até a linha em branco
 
         # Trechos procurados na janela, em minúsculas. O primeiro byte fica
         # na parte alta: a janela faz (janela << 8) | byte a cada byte lido.
-        .set METHOD_GET,     0x67657420           # "get "
         .set METHOD_HEAD,    0x68656164           # "head"
         .set END_OF_HEADERS, 0x0D0A0D0A           # "\r\n\r\n"
-        .set W_CONNECT,      0x0A636F6E6E656374   # "\nconnect"
-        .set W_NECTION,      0x6E656374696F6E3A   # "nection:"
-        .set W_LENGTH,       0x2D6C656E6774683A   # "-length:"
+        .set W_CON,          0x0A636F6E           # "\ncon"      \ "\nconnection:"
+        .set W_NECTION,      0x6E656374696F6E3A   # "nection:"  /
+        .set W_CONTENT,      0x0A636F6E74656E74   # "\ncontent" \ "\ncontent-length:"
+        .set W_LENGTH,       0x2D6C656E6774683A   # "-length:"  /
+        .set W_TRANSFE,      0x0A7472616E736665   # "\ntransfe" \
+        .set W_ANSFER_E,     0x616E736665722D65   # "ansfer-e"   } "\ntransfer-encoding:"
+        .set W_NCODING,      0x6E636F64696E673A   # "ncoding:"  /
+        .set W_EXPECT,       0x0A6578706563743A   # "\nexpect:"
         .set W_EP_ALIVE,     0x65702D616C697665   # "ep-alive"
         .set W_CLOSE,        0x636C6F7365000000   # "close", alinhado no topo
+        .set W_CHUNKED,      0x6368756E6B656400   # "chunked", alinhado no topo
 
         # Sem fds para aceitar conexões: tenta de novo após este intervalo
         .set ACCEPT_RETRY_MS, 100
@@ -287,6 +317,25 @@ r408_body:
 r408_end:
         .set R408_HDR_LEN,   r408_body - r408     # o que um HEAD recebe
         .set R408_LEN,       r408_end - r408
+
+# Resposta para corpo de requisição malformado
+r400:
+        .ascii "HTTP/1.1 400 Bad Request\r\n"
+        .ascii "Content-Type: text/html; charset=utf-8\r\n"
+        CONTENT_LENGTH r400_body, r400_end
+        .ascii "Connection: close\r\n"
+        .ascii "\r\n"
+r400_body:
+        .ascii "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>400 Bad Request</title></head>"
+        .ascii "<body><h1>400 Bad Request</h1><p>Requisi\303\247\303\243o malformada.</p></body></html>\n"
+r400_end:
+        .set R400_HDR_LEN,   r400_body - r400     # o que um HEAD recebe
+        .set R400_LEN,       r400_end - r400
+
+# Resposta intermediária para "Expect: 100-continue": pode mandar o corpo
+r100:
+        .ascii "HTTP/1.1 100 Continue\r\n\r\n"
+r100_end:
 
 msg_ok:
         .ascii "Servidor HTTP em Assembly (epoll) rodando. Abra http://localhost:"
@@ -667,7 +716,10 @@ do_accept:
 
         STATE_PTR rax, r13
         mov     qword ptr [rax + ST_WINDOW], 0
+        mov     qword ptr [rax + ST_WINDOW_HI], 0
         mov     qword ptr [rax + ST_METHOD], 0      # método e flags
+        mov     qword ptr [rax + ST_REMAIN], 0
+        mov     dword ptr [rax + ST_PHASE], PH_HEADERS
 
         # epoll_ctl(ep, ADD, client, {EPOLLIN | EPOLLRDHUP, data = client})
         mov     dword ptr [rsp], EPOLLIN | EPOLLRDHUP
@@ -729,20 +781,29 @@ handle_client:
 
         # Percorre os bytes recebidos. Registradores:
         #   r9  = byte atual           r10 = bytes restantes
-        #   rdx = janela (8 últimos)   r8d = 4 primeiros bytes da requisição
+        #   rsi:rdx = janela (16 últimos bytes; os 8 mais recentes em rdx)
+        #   r8d = 4 primeiros bytes da requisição (método)
         #   ecx = flags F_*            rax, r11 = rascunho
+        #   rdi = estado da conexão (fase e bytes de corpo ficam na memória)
         lea     r9, [rsp + BUF_OFF]
         mov     r10, rax
         mov     rdx, qword ptr [rdi + ST_WINDOW]
+        mov     rsi, qword ptr [rdi + ST_WINDOW_HI]
         mov     ecx, dword ptr [rdi + ST_FLAGS]
 scan:
+        mov     eax, dword ptr [rdi + ST_PHASE]
+        test    eax, eax
+        jnz     body_phase
+
+        # ================= cabeçalhos =================
         movzx   eax, byte ptr [r9]
         lea     r11d, [rax - 'A']           # maiúscula -> minúscula
         cmp     r11d, 'Z' - 'A'
         ja      1f
         or      al, 0x20
 1:
-        shl     rdx, 8                      # janela = (janela << 8) | byte
+        shld    rsi, rdx, 8                 # janela = (janela << 8) | byte
+        shl     rdx, 8
         mov     dl, al
 
         test    r8d, 0xFF000000             # método: junta só os 4 primeiros bytes
@@ -754,7 +815,13 @@ scan:
         jne     in_line
 
         # ---- fim de uma linha ----
-        and     ecx, ~(F_C1 | F_CONN)
+        test    ecx, F_VLEN                 # "Content-Length:" sem nenhum dígito
+        jz      1f
+        test    ecx, F_LENDIGIT
+        jnz     1f
+        or      ecx, F_BAD
+1:
+        and     ecx, ~(F_IN_VALUE | F_T1)
         test    ecx, F_LINE1
         jnz     1f
         # fim da primeira linha: a janela termina em "1.x\r\n"; x é a versão
@@ -766,72 +833,293 @@ scan:
         or      ecx, F_V10
 1:
         cmp     edx, END_OF_HEADERS
-        je      request_complete
-        jmp     next_byte
+        jne     next_byte
+        inc     r9
+        dec     r10
+        jmp     headers_done
 
 in_line:
-        test    ecx, F_CONN
-        jz      1f
-        # ---- dentro do valor de "Connection:": procura close / keep-alive ----
+        test    ecx, F_IN_VALUE
+        jz      header_name
+        test    ecx, F_VCONN
+        jnz     value_connection
+        test    ecx, F_VLEN
+        jnz     value_length
+
+        # ---- valor de "Transfer-Encoding:": procura "chunked" ----
+        mov     r11, rdx
+        shl     r11, 8                      # só os 7 últimos bytes
+        movabs  rax, W_CHUNKED
+        cmp     r11, rax
+        jne     next_byte
+        or      ecx, F_CHUNKED
+        jmp     next_byte
+
+value_length:
+        # ---- valor de "Content-Length:": acumula o número decimal ----
+        cmp     al, ' '
+        je      next_byte
+        cmp     al, '\t'
+        je      next_byte
+        cmp     al, '\r'
+        je      next_byte
+        sub     eax, '0'
+        cmp     eax, 9
+        ja      header_bad                  # não é dígito
+        cmp     byte ptr [rdi + ST_REMAIN + 7], 0
+        jne     header_bad                  # número absurdo (estouraria 64 bits)
+        mov     r11, qword ptr [rdi + ST_REMAIN]
+        imul    r11, r11, 10
+        add     r11, rax
+        mov     qword ptr [rdi + ST_REMAIN], r11
+        or      ecx, F_LENDIGIT
+        jmp     next_byte
+
+value_connection:
+        # ---- valor de "Connection:": procura close / keep-alive ----
         mov     r11, rdx
         shl     r11, 24                     # só os 5 últimos bytes
         movabs  rax, W_CLOSE
         cmp     r11, rax
-        jne     2f
+        jne     1f
         or      ecx, F_CLOSE
-2:
+1:
         movabs  rax, W_EP_ALIVE
         cmp     rdx, rax
         jne     next_byte
         or      ecx, F_KA
         jmp     next_byte
-1:
-        # ---- nome de cabeçalho: "connection:" e "...-length:" ----
+
+header_name:
+        # ---- nome de cabeçalho: só interessa ao chegar no ":" ----
         cmp     al, ':'
+        jne     3f
+        movabs  rax, W_NECTION              # "\nconnection:"
+        cmp     rdx, rax
         jne     1f
-        movabs  rax, W_LENGTH
-        cmp     rdx, rax
-        jne     2f
-        or      ecx, F_BODY
-        jmp     next_byte
-2:
-        movabs  rax, W_NECTION
-        cmp     rdx, rax
+        cmp     esi, W_CON
         jne     next_byte
-        test    ecx, F_C1                   # ...e a linha começou com "connect"
-        jz      next_byte
-        or      ecx, F_CONN
+        or      ecx, F_VCONN
         jmp     next_byte
 1:
-        cmp     al, 't'
+        movabs  rax, W_LENGTH               # "\ncontent-length:"
+        cmp     rdx, rax
+        jne     1f
+        movabs  rax, W_CONTENT
+        cmp     rsi, rax
         jne     next_byte
-        movabs  rax, W_CONNECT              # "\nconnect": início de linha
+        test    ecx, F_CL                   # repetido: não dá para confiar
+        jnz     header_bad
+        or      ecx, F_CL | F_VLEN
+        jmp     next_byte
+1:
+        movabs  rax, W_NCODING              # "\ntransfer-encoding:"
+        cmp     rdx, rax
+        jne     1f
+        movabs  rax, W_ANSFER_E
+        cmp     rsi, rax
+        jne     next_byte
+        test    ecx, F_T1
+        jz      next_byte
+        or      ecx, F_TE | F_VTE
+        jmp     next_byte
+1:
+        movabs  rax, W_EXPECT               # "\nexpect:"
         cmp     rdx, rax
         jne     next_byte
-        or      ecx, F_C1
+        or      ecx, F_EXPECT
+        jmp     next_byte
+3:
+        cmp     al, 'e'
+        jne     next_byte
+        movabs  rax, W_TRANSFE              # "\ntransfe": início de linha
+        cmp     rdx, rax
+        jne     next_byte
+        or      ecx, F_T1
+        jmp     next_byte
+
+header_bad:
+        or      ecx, F_BAD
 
 next_byte:
         inc     r9
         dec     r10
+scan_check:
+        test    r10, r10
         jnz     scan
+save_state:
         # acabaram os bytes: guarda o estado e espera o resto
         mov     qword ptr [rdi + ST_WINDOW], rdx
+        mov     qword ptr [rdi + ST_WINDOW_HI], rsi
         mov     dword ptr [rdi + ST_METHOD], r8d
         mov     dword ptr [rdi + ST_FLAGS], ecx
+        cmp     dword ptr [rdi + ST_PHASE], PH_HEADERS
+        je      event_done
+        # no meio do corpo: chegaram dados, então renova o prazo
+        LIST_REMOVE
+        LIST_APPEND
         jmp     event_done
 
-request_complete:
-        # Mantém a conexão aberta? Só para GET/HEAD sem corpo, sem
-        # "Connection: close" e, no HTTP/1.0, com "Connection: keep-alive".
-        # (Com corpo teríamos que saber onde ele termina para achar a
-        # próxima requisição; nesses casos respondemos e fechamos.)
-        xor     eax, eax
-        cmp     r8d, METHOD_GET
-        je      1f
-        cmp     r8d, METHOD_HEAD
-        jne     3f
+# ---- fim dos cabeçalhos: tem corpo? (r9/r10 já apontam para depois deles) ----
+headers_done:
+        test    ecx, F_BAD
+        jnz     bad_request
+        test    ecx, F_TE
+        jz      1f
+        # Transfer-Encoding: só sabemos ler "chunked", e sem Content-Length junto
+        test    ecx, F_CL
+        jnz     bad_request
+        test    ecx, F_CHUNKED
+        jz      bad_request
+        mov     dword ptr [rdi + ST_PHASE], PH_CH_SIZE
+        jmp     2f
 1:
-        test    ecx, F_CLOSE | F_BODY
+        cmp     qword ptr [rdi + ST_REMAIN], 0
+        je      request_complete            # sem corpo
+        mov     dword ptr [rdi + ST_PHASE], PH_BODY
+2:
+        # "Expect: 100-continue": o cliente espera o aval antes de mandar o
+        # corpo. Só respondemos se o corpo ainda não começou a chegar.
+        test    ecx, F_EXPECT
+        jz      scan_check
+        test    ecx, F_V10
+        jnz     scan_check
+        test    r10, r10
+        jnz     scan_check
+        # sendto(client, r100, len, MSG_NOSIGNAL, NULL, 0) usa todos os
+        # registradores do scan: guarda na pilha e restaura.
+        push    rdi
+        push    rsi
+        push    rdx
+        push    rcx
+        push    r8
+        push    r9
+        push    r10
+        mov     eax, SYS_SENDTO
+        mov     rdi, r13
+        lea     rsi, [rip + r100]
+        mov     edx, r100_end - r100
+        mov     r10d, MSG_NOSIGNAL
+        xor     r8d, r8d
+        xor     r9d, r9d
+        syscall
+        pop     r10
+        pop     r9
+        pop     r8
+        pop     rcx
+        pop     rdx
+        pop     rsi
+        pop     rdi
+        jmp     scan_check
+
+# ================= corpo =================
+body_phase:
+        cmp     eax, PH_BODY
+        je      skip_bytes
+        cmp     eax, PH_CH_DATA
+        je      skip_bytes
+        movzx   r11d, byte ptr [r9]
+        cmp     eax, PH_TRAILERS
+        je      ph_trailers
+        cmp     eax, PH_CH_EXT
+        je      ph_ch_ext
+        cmp     eax, PH_CH_DATA_END
+        je      ph_ch_data_end
+
+        # ---- PH_CH_SIZE: tamanho do chunk, em hexadecimal ----
+        cmp     r11b, '\n'
+        je      ch_size_done
+        cmp     r11b, ';'                   # extensão do chunk: ignora até o fim da linha
+        jne     1f
+        mov     dword ptr [rdi + ST_PHASE], PH_CH_EXT
+        jmp     next_byte
+1:
+        cmp     r11b, '\r'
+        je      next_byte
+        cmp     r11b, ' '
+        je      next_byte
+        cmp     r11b, '\t'
+        je      next_byte
+        mov     eax, r11d
+        sub     eax, '0'
+        cmp     eax, 9
+        jbe     2f
+        mov     eax, r11d
+        or      eax, 0x20
+        sub     eax, 'a'
+        cmp     eax, 5
+        ja      bad_request                 # não é dígito hexadecimal
+        add     eax, 10
+2:
+        cmp     byte ptr [rdi + ST_REMAIN + 7], 0x0F
+        ja      bad_request                 # estouraria 64 bits
+        mov     r11, qword ptr [rdi + ST_REMAIN]
+        shl     r11, 4
+        or      r11, rax
+        mov     qword ptr [rdi + ST_REMAIN], r11
+        or      ecx, F_CHDIGIT
+        jmp     next_byte
+
+ph_ch_ext:
+        cmp     r11b, '\n'
+        jne     next_byte
+ch_size_done:
+        test    ecx, F_CHDIGIT
+        jz      bad_request                 # linha de tamanho sem número
+        and     ecx, ~F_CHDIGIT
+        cmp     qword ptr [rdi + ST_REMAIN], 0
+        je      1f
+        mov     dword ptr [rdi + ST_PHASE], PH_CH_DATA
+        jmp     next_byte
+1:
+        # chunk de tamanho 0: fim do corpo. Faltam os "trailers" (cabeçalhos
+        # finais, quase sempre nenhum) e a linha em branco: procuramos o
+        # "\r\n\r\n" com a mesma janela, já contando o "\r\n" desta linha.
+        mov     dword ptr [rdi + ST_PHASE], PH_TRAILERS
+        mov     edx, 0x0D0A
+        jmp     next_byte
+
+ph_ch_data_end:
+        cmp     r11b, '\r'
+        je      next_byte
+        cmp     r11b, '\n'
+        jne     bad_request
+        mov     dword ptr [rdi + ST_PHASE], PH_CH_SIZE     # ST_REMAIN já é 0
+        jmp     next_byte
+
+ph_trailers:
+        shl     rdx, 8
+        mov     dl, r11b
+        cmp     edx, END_OF_HEADERS
+        jne     next_byte
+        inc     r9
+        dec     r10
+        mov     dword ptr [rdi + ST_PHASE], PH_HEADERS
+        jmp     request_complete
+
+skip_bytes:
+        # pula de uma vez min(ST_REMAIN, bytes restantes no buffer)
+        mov     rax, qword ptr [rdi + ST_REMAIN]
+        cmp     rax, r10
+        cmova   rax, r10
+        add     r9, rax
+        sub     r10, rax
+        sub     qword ptr [rdi + ST_REMAIN], rax
+        jnz     save_state                  # ainda falta corpo: o buffer acabou
+        cmp     dword ptr [rdi + ST_PHASE], PH_BODY
+        je      1f
+        mov     dword ptr [rdi + ST_PHASE], PH_CH_DATA_END
+        jmp     scan_check
+1:
+        mov     dword ptr [rdi + ST_PHASE], PH_HEADERS
+        # corpo completo: responde
+
+# ---- requisição completa (r9/r10 já apontam para depois dela) ----
+request_complete:
+        # Mantém a conexão aberta? Sim, a menos que o cliente peça
+        # "Connection: close" ou seja HTTP/1.0 sem "Connection: keep-alive".
+        xor     eax, eax
+        test    ecx, F_CLOSE
         jnz     3f
         test    ecx, F_V10
         jz      2f
@@ -882,13 +1170,35 @@ request_complete:
         # ---- keep-alive: zera o estado, renova o prazo e segue lendo ----
         # (se vieram mais requisições neste mesmo pacote, já são tratadas)
         mov     qword ptr [rdi + ST_WINDOW], 0
+        mov     qword ptr [rdi + ST_WINDOW_HI], 0
         mov     qword ptr [rdi + ST_METHOD], 0      # método e flags
+        mov     qword ptr [rdi + ST_REMAIN], 0
         LIST_REMOVE
         LIST_APPEND
         xor     edx, edx
+        xor     esi, esi
         xor     r8d, r8d
         xor     ecx, ecx
-        jmp     next_byte
+        jmp     scan_check
+
+# ---- corpo malformado: 400 e fecha (não dá para achar a próxima requisição) ----
+bad_request:
+        # sendto(client, r400, len, MSG_NOSIGNAL, NULL, 0); HEAD vai sem corpo
+        mov     edx, R400_LEN
+        cmp     r8d, METHOD_HEAD
+        jne     1f
+        mov     edx, R400_HDR_LEN
+1:
+        mov     eax, SYS_SENDTO
+        mov     rdi, r13
+        lea     rsi, [rip + r400]
+        mov     r10d, MSG_NOSIGNAL
+        xor     r8d, r8d
+        xor     r9d, r9d
+        syscall
+        test    rax, rax
+        js      close_client
+        STATE_PTR rdi, r13
 
 finish:
         mov     dword ptr [rdi + ST_METHOD], DRAINING
