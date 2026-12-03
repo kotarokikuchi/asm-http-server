@@ -13,12 +13,18 @@
 #   - O fim da requisição (\r\n\r\n) é detectado mesmo que chegue em vários
 #     pedaços: guardamos os últimos 4 bytes recebidos de cada fd.
 #   - HEAD recebe só os cabeçalhos (guardamos também os 4 primeiros bytes).
-#   - Depois de responder fazemos shutdown(SHUT_WR) e só damos close() quando
-#     o cliente fecha o lado dele: fechar com dados não lidos geraria RST e
-#     o cliente poderia perder a resposta.
-#   - Tempo limite: a requisição completa tem que chegar em até TIMEOUT
-#     segundos após a conexão, e o cliente tem mais TIMEOUT segundos para
-#     fechar depois da resposta. Quem estoura o prazo é fechado. Cada thread
+#   - Keep-alive: requisições GET/HEAD sem corpo mantêm a conexão aberta
+#     para a próxima requisição (padrão no HTTP/1.1; no HTTP/1.0 só com
+#     "Connection: keep-alive"). Várias requisições no mesmo pacote
+#     (pipelining) são respondidas em sequência.
+#   - Nos outros casos ("Connection: close", HTTP/1.0, métodos com corpo)
+#     respondemos, fazemos shutdown(SHUT_WR) e só damos close() quando o
+#     cliente fecha o lado dele: fechar com dados não lidos geraria RST e o
+#     cliente poderia perder a resposta.
+#   - Tempo limite: cada requisição completa tem que chegar em até TIMEOUT
+#     segundos (contados da conexão ou da resposta anterior), e o cliente
+#     tem TIMEOUT segundos para fechar depois de uma resposta com
+#     "Connection: close". Quem estoura o prazo é fechado. Cada thread
 #     mantém suas conexões numa lista ordenada por prazo (a mais antiga na
 #     frente), então só precisa olhar a primeira.
 #   - Se os file descriptors acabarem (EMFILE), a thread para de escutar por
@@ -36,7 +42,7 @@
         .set SYS_CLOSE,         3
         .set SYS_MMAP,          9
         .set SYS_SOCKET,        41
-        .set SYS_SENDTO,        44
+        .set SYS_SENDMSG,       46
         .set SYS_SHUTDOWN,      48
         .set SYS_BIND,          49
         .set SYS_LISTEN,        50
@@ -97,25 +103,52 @@
         #   [rsp + LIST_HEAD]   fd da conexão com o prazo mais próximo (-1 = lista vazia)
         #   [rsp + LIST_TAIL]   fd da conexão com o prazo mais distante
         #   [rsp + NOW_OFF]     struct timespec: relógio lido após cada epoll_wait
+        #   [rsp + KEEP_OFF]    1 se a resposta em envio mantém a conexão aberta
+        #   [rsp + MSG_OFF]     struct msghdr do sendmsg (56 bytes)
+        #   [rsp + IOV_OFF]     struct iovec[2]: [0] = cabeçalhos, [1] = corpo
         #   [rsp + EVENTS_OFF]  vetor de eventos do epoll_wait
         #   [rsp + BUF_OFF]     buffer de leitura
         .set LIST_HEAD,      12
         .set LIST_TAIL,      16
         .set NOW_OFF,        24
-        .set EVENTS_OFF,     40
+        .set KEEP_OFF,       40
+        .set MSG_OFF,        48
+        .set MSG_IOV,        MSG_OFF + 16     # msghdr.msg_iov
+        .set MSG_IOVLEN,     MSG_OFF + 24     # msghdr.msg_iovlen
+        .set IOV_OFF,        104
+        .set EVENTS_OFF,     136
         .set BUF_OFF,        EVENTS_OFF + MAX_EVENTS * EVENT_SIZE
         .set FRAME_SIZE,     BUF_OFF + BUF_SIZE
 
         # Estado por conexão, indexado pelo número do fd (32 bytes cada):
         .set MAX_FDS,        1048576
         .set STATE_SHIFT,    5            # log2 do tamanho de cada entrada
-        .set ST_WINDOW,      0    # últimos 4 bytes recebidos (janela para achar "\r\n\r\n")
-        .set ST_METHOD,      4    # 4 primeiros bytes da requisição (o método), ou DRAINING
-        .set ST_DEADLINE,    8    # prazo: segundo (CLOCK_MONOTONIC) em que a conexão expira
-        .set ST_NEXT,        12   # fd seguinte na lista de prazos da thread (-1 = fim)
-        .set ST_PREV,        16   # fd anterior na lista (-1 = início)
+        .set ST_WINDOW,      0    # últimos 8 bytes recebidos, em minúsculas (janela deslizante)
+        .set ST_METHOD,      8    # 4 primeiros bytes da requisição (o método), ou DRAINING
+        .set ST_FLAGS,       12   # F_*: o que já vimos nos cabeçalhos desta requisição
+        .set ST_DEADLINE,    16   # prazo: segundo (CLOCK_MONOTONIC) em que a conexão expira
+        .set ST_NEXT,        20   # fd seguinte na lista de prazos da thread (-1 = fim)
+        .set ST_PREV,        24   # fd anterior na lista (-1 = início)
         .set DRAINING,       -1       # já respondemos: só descartamos o que chegar
-        .set METHOD_HEAD,    0x48454144   # "HEAD"
+
+        .set F_LINE1,        1    # a primeira linha (método, caminho, versão) já terminou
+        .set F_V10,          2    # HTTP/1.0: fecha, a menos que peça keep-alive
+        .set F_C1,           4    # a linha atual começa com "connect"
+        .set F_CONN,         8    # estamos no valor de um cabeçalho "Connection:"
+        .set F_CLOSE,        16   # "Connection: close"
+        .set F_KA,           32   # "Connection: keep-alive"
+        .set F_BODY,         64   # tem "Content-Length": a requisição traz corpo
+
+        # Trechos procurados na janela, em minúsculas. O primeiro byte fica
+        # na parte alta: a janela faz (janela << 8) | byte a cada byte lido.
+        .set METHOD_GET,     0x67657420           # "get "
+        .set METHOD_HEAD,    0x68656164           # "head"
+        .set END_OF_HEADERS, 0x0D0A0D0A           # "\r\n\r\n"
+        .set W_CONNECT,      0x0A636F6E6E656374   # "\nconnect"
+        .set W_NECTION,      0x6E656374696F6E3A   # "nection:"
+        .set W_LENGTH,       0x2D6C656E6774683A   # "-length:"
+        .set W_EP_ALIVE,     0x65702D616C697665   # "ep-alive"
+        .set W_CLOSE,        0x636C6F7365000000   # "close", alinhado no topo
 
         # Sem fds para aceitar conexões: tenta de novo após este intervalo
         .set ACCEPT_RETRY_MS, 100
@@ -178,7 +211,9 @@ reuse_opt:
 rlimit:
         .quad 0, 0
 
-response:
+# Cabeçalhos da resposta, em duas versões: a que fecha a conexão e a que a
+# mantém aberta. O corpo (HTML) é um só e vai junto no mesmo sendmsg.
+        .macro HEADERS
         .ascii "HTTP/1.1 200 OK\r\n"
         .ascii "Content-Type: text/html; charset=utf-8\r\n"
         .ascii "Content-Length: "
@@ -193,8 +228,23 @@ response:
         .byte ' ' + ((body_end - body >= 10) & ('0' - ' ' + ((body_end - body) / 10) % 10))
         .byte '0' + (body_end - body) % 10
         .ascii "\r\n"
+        .endm
+
+hdr_close:
+        HEADERS
         .ascii "Connection: close\r\n"
         .ascii "\r\n"
+hdr_close_end:
+
+hdr_keep:
+        HEADERS
+        .ascii "Connection: keep-alive\r\n"
+        .ascii "Keep-Alive: timeout="
+        DECIMAL TIMEOUT
+        .ascii "\r\n"
+        .ascii "\r\n"
+hdr_keep_end:
+
 body:
         .ascii "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Hello</title></head>"
         .ascii "<body><h1>Hello, World!</h1><p>Servido por Assembly x86-64!!!!</p>"
@@ -208,8 +258,9 @@ body:
         .endif
         .ascii "</body></html>\n"
 body_end:
-        .set HEADERS_LEN,  body - response        # o que um HEAD recebe
-        .set RESPONSE_LEN, body_end - response
+        .set BODY_LEN,       body_end - body
+        .set HDR_CLOSE_LEN,  hdr_close_end - hdr_close
+        .set HDR_KEEP_LEN,   hdr_keep_end - hdr_keep
 
         .if body_end - body >= 10000
         .error "HTML maior que 9999 bytes: estenda o calculo do Content-Length"
@@ -411,6 +462,20 @@ worker:
         mov     dword ptr [rsp + LIST_HEAD], -1
         mov     dword ptr [rsp + LIST_TAIL], -1
 
+        # msghdr do sendmsg: tudo zero, menos msg_iov. O iovec[1] é sempre o
+        # corpo; o iovec[0] e o msg_iovlen são preenchidos a cada resposta.
+        xor     eax, eax
+        mov     qword ptr [rsp + MSG_OFF], rax
+        mov     qword ptr [rsp + MSG_OFF + 8], rax
+        mov     qword ptr [rsp + MSG_OFF + 32], rax
+        mov     qword ptr [rsp + MSG_OFF + 40], rax
+        mov     qword ptr [rsp + MSG_OFF + 48], rax
+        lea     rax, [rsp + IOV_OFF]
+        mov     qword ptr [rsp + MSG_IOV], rax
+        lea     rax, [rip + body]
+        mov     qword ptr [rsp + IOV_OFF + 16], rax
+        mov     qword ptr [rsp + IOV_OFF + 24], BODY_LEN
+
         # epoll_create1(0)
         mov     eax, SYS_EPOLL_CREATE1
         xor     edi, edi
@@ -442,6 +507,7 @@ event_loop:
         STATE_PTR rdx, rax
         mov     r10d, dword ptr [rdx + ST_DEADLINE]
         sub     r10d, dword ptr [rsp + NOW_OFF]
+        inc     r10d                        # só vence DEPOIS do segundo do prazo
         cmp     r10d, 1
         jge     3f
         mov     r10d, 1
@@ -509,7 +575,10 @@ expire:
         STATE_PTR rdi, r13
         mov     eax, dword ptr [rdi + ST_DEADLINE]
         cmp     eax, dword ptr [rsp + NOW_OFF]
-        jg      event_loop                  # a mais antiga ainda está no prazo
+        # O relógio é em segundos inteiros: só fechamos quando o segundo do
+        # prazo já passou, para nunca fechar antes de TIMEOUT (pode levar até
+        # 1 s a mais).
+        jge     event_loop                  # a mais antiga ainda está no prazo
         LIST_REMOVE
         mov     eax, SYS_CLOSE
         mov     rdi, r13
@@ -533,7 +602,8 @@ do_accept:
         jae     close_new
 
         STATE_PTR rax, r13
-        mov     qword ptr [rax], 0          # zera janela e método
+        mov     qword ptr [rax + ST_WINDOW], 0
+        mov     qword ptr [rax + ST_METHOD], 0      # método e flags
 
         # epoll_ctl(ep, ADD, client, {EPOLLIN | EPOLLRDHUP, data = client})
         mov     dword ptr [rsp], EPOLLIN | EPOLLRDHUP
@@ -593,52 +663,171 @@ handle_client:
         cmp     r8d, DRAINING
         je      event_done                  # já respondida: descarta o que chegou
 
-        # Procura "\r\n\r\n" com janela deslizante de 4 bytes:
-        #   edx = (edx << 8) | byte   -> edx == 0x0D0A0D0A marca o fim do cabeçalho
-        # r8d junta do mesmo jeito os 4 PRIMEIROS bytes (para de deslocar
-        # quando o byte mais alto é preenchido).
-        lea     rsi, [rsp + BUF_OFF]
-        mov     rcx, rax
-        mov     edx, dword ptr [rdi + ST_WINDOW]
+        # Percorre os bytes recebidos. Registradores:
+        #   r9  = byte atual           r10 = bytes restantes
+        #   rdx = janela (8 últimos)   r8d = 4 primeiros bytes da requisição
+        #   ecx = flags F_*            rax, r11 = rascunho
+        lea     r9, [rsp + BUF_OFF]
+        mov     r10, rax
+        mov     rdx, qword ptr [rdi + ST_WINDOW]
+        mov     ecx, dword ptr [rdi + ST_FLAGS]
 scan:
-        mov     al, byte ptr [rsi]
-        shl     edx, 8
+        movzx   eax, byte ptr [r9]
+        lea     r11d, [rax - 'A']           # maiúscula -> minúscula
+        cmp     r11d, 'Z' - 'A'
+        ja      1f
+        or      al, 0x20
+1:
+        shl     rdx, 8                      # janela = (janela << 8) | byte
         mov     dl, al
-        test    r8d, 0xFF000000
+
+        test    r8d, 0xFF000000             # método: junta só os 4 primeiros bytes
         jnz     1f
         shl     r8d, 8
         mov     r8b, al
 1:
-        cmp     edx, 0x0D0A0D0A
+        cmp     al, '\n'
+        jne     in_line
+
+        # ---- fim de uma linha ----
+        and     ecx, ~(F_C1 | F_CONN)
+        test    ecx, F_LINE1
+        jnz     1f
+        # fim da primeira linha: a janela termina em "1.x\r\n"; x é a versão
+        or      ecx, F_LINE1
+        mov     r11, rdx
+        shr     r11, 16
+        cmp     r11b, '0'
+        jne     1f
+        or      ecx, F_V10
+1:
+        cmp     edx, END_OF_HEADERS
         je      request_complete
-        inc     rsi
-        dec     rcx
+        jmp     next_byte
+
+in_line:
+        test    ecx, F_CONN
+        jz      1f
+        # ---- dentro do valor de "Connection:": procura close / keep-alive ----
+        mov     r11, rdx
+        shl     r11, 24                     # só os 5 últimos bytes
+        movabs  rax, W_CLOSE
+        cmp     r11, rax
+        jne     2f
+        or      ecx, F_CLOSE
+2:
+        movabs  rax, W_EP_ALIVE
+        cmp     rdx, rax
+        jne     next_byte
+        or      ecx, F_KA
+        jmp     next_byte
+1:
+        # ---- nome de cabeçalho: "connection:" e "...-length:" ----
+        cmp     al, ':'
+        jne     1f
+        movabs  rax, W_LENGTH
+        cmp     rdx, rax
+        jne     2f
+        or      ecx, F_BODY
+        jmp     next_byte
+2:
+        movabs  rax, W_NECTION
+        cmp     rdx, rax
+        jne     next_byte
+        test    ecx, F_C1                   # ...e a linha começou com "connect"
+        jz      next_byte
+        or      ecx, F_CONN
+        jmp     next_byte
+1:
+        cmp     al, 't'
+        jne     next_byte
+        movabs  rax, W_CONNECT              # "\nconnect": início de linha
+        cmp     rdx, rax
+        jne     next_byte
+        or      ecx, F_C1
+
+next_byte:
+        inc     r9
+        dec     r10
         jnz     scan
-        mov     dword ptr [rdi + ST_WINDOW], edx    # requisição incompleta: guarda e espera
+        # acabaram os bytes: guarda o estado e espera o resto
+        mov     qword ptr [rdi + ST_WINDOW], rdx
         mov     dword ptr [rdi + ST_METHOD], r8d
+        mov     dword ptr [rdi + ST_FLAGS], ecx
         jmp     event_done
 
 request_complete:
-        mov     dword ptr [rdi + ST_METHOD], DRAINING
-
-        # HEAD recebe só os cabeçalhos; qualquer outro método, a página.
-        mov     edx, RESPONSE_LEN
+        # Mantém a conexão aberta? Só para GET/HEAD sem corpo, sem
+        # "Connection: close" e, no HTTP/1.0, com "Connection: keep-alive".
+        # (Com corpo teríamos que saber onde ele termina para achar a
+        # próxima requisição; nesses casos respondemos e fechamos.)
+        xor     eax, eax
+        cmp     r8d, METHOD_GET
+        je      1f
         cmp     r8d, METHOD_HEAD
-        jne     1f
-        mov     edx, HEADERS_LEN
+        jne     3f
 1:
-        # sendto(client, response, len, MSG_NOSIGNAL, NULL, 0)
-        # A resposta é pequena (algumas centenas de bytes) e cabe inteira no
-        # buffer de envio de um socket recém-aberto, então um único envio basta.
-        mov     eax, SYS_SENDTO
+        test    ecx, F_CLOSE | F_BODY
+        jnz     3f
+        test    ecx, F_V10
+        jz      2f
+        test    ecx, F_KA
+        jz      3f
+2:
+        mov     eax, 1
+3:
+        mov     dword ptr [rsp + KEEP_OFF], eax
+
+        # iovec[0] = cabeçalhos (versão keep-alive ou close)
+        lea     rsi, [rip + hdr_close]
+        mov     edx, HDR_CLOSE_LEN
+        test    eax, eax
+        jz      1f
+        lea     rsi, [rip + hdr_keep]
+        mov     edx, HDR_KEEP_LEN
+1:
+        mov     qword ptr [rsp + IOV_OFF], rsi
+        mov     qword ptr [rsp + IOV_OFF + 8], rdx
+
+        # HEAD recebe só os cabeçalhos (1 iovec); os demais, a página (2)
+        mov     eax, 1
+        cmp     r8d, METHOD_HEAD
+        je      1f
+        mov     eax, 2
+        add     edx, BODY_LEN
+1:
+        mov     qword ptr [rsp + MSG_IOVLEN], rax
+        mov     r8d, edx                    # r8 = total de bytes a enviar
+
+        # sendmsg(client, &msghdr, MSG_NOSIGNAL)
+        # A resposta é pequena e normalmente cabe inteira no buffer de envio.
+        # Se não couber (cliente manda requisições sem ler as respostas),
+        # o envio vem parcial ou falha: fechamos a conexão.
+        mov     eax, SYS_SENDMSG
         mov     rdi, r13
-        lea     rsi, [rip + response]
-        mov     r10d, MSG_NOSIGNAL
-        xor     r8d, r8d
-        xor     r9d, r9d
+        lea     rsi, [rsp + MSG_OFF]
+        mov     edx, MSG_NOSIGNAL
         syscall
-        test    rax, rax
-        js      close_client
+        cmp     rax, r8
+        jne     close_client
+
+        STATE_PTR rdi, r13
+        cmp     dword ptr [rsp + KEEP_OFF], 0
+        je      finish
+
+        # ---- keep-alive: zera o estado, renova o prazo e segue lendo ----
+        # (se vieram mais requisições neste mesmo pacote, já são tratadas)
+        mov     qword ptr [rdi + ST_WINDOW], 0
+        mov     qword ptr [rdi + ST_METHOD], 0      # método e flags
+        LIST_REMOVE
+        LIST_APPEND
+        xor     edx, edx
+        xor     r8d, r8d
+        xor     ecx, ecx
+        jmp     next_byte
+
+finish:
+        mov     dword ptr [rdi + ST_METHOD], DRAINING
 
         # shutdown(client, SHUT_WR): envia o FIN, mas mantém o fd aberto até o
         # cliente fechar (read == 0). Um close() agora, com dados ainda por
