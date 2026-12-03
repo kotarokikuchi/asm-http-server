@@ -6,7 +6,7 @@ Servidor web "Hello, World!" escrito em Assembly x86-64 para Linux, **sem libc**
 - **Sockets não bloqueantes**: conexões lentas ou ociosas não prendem threads.
 - **Requisições fragmentadas**: o fim do cabeçalho (`\r\n\r\n`) é detectado mesmo quando chega em vários pacotes.
 - **Keep-alive**: a mesma conexão atende várias requisições `GET`/`HEAD` em sequência (padrão no HTTP/1.1; no HTTP/1.0, com `Connection: keep-alive`), inclusive várias no mesmo pacote (pipelining).
-- **Tempo limite**: cada requisição completa precisa chegar em até 10 s (configurável), contados da conexão ou da resposta anterior; quem estoura o prazo é desconectado.
+- **Tempo limite**: cada requisição completa precisa chegar em até 10 s (configurável), contados da conexão ou da resposta anterior; quem estoura o prazo com uma requisição pela metade recebe `408 Request Timeout`, e conexões que não enviaram nada são fechadas em silêncio.
 - **Fechamento limpo**: ao encerrar uma conexão depois de responder, o servidor espera o cliente fechar a conexão, para a resposta não se perder num RST.
 - **Sem fds, sem pânico**: se os file descriptors acabarem, as threads pausam o `accept` por 100 ms em vez de girar a 100% de CPU.
 - **Hot reload** em desenvolvimento: recompila e reinicia ao salvar, e o navegador recarrega sozinho.
@@ -50,7 +50,6 @@ A build de desenvolvimento fica em `.dev/` e inclui um pequeno script de live re
 
 ## Limitações
 
-- O tempo limite fecha a conexão sem enviar uma resposta de erro (como `408 Request Timeout`).
 - Requisições com corpo (`POST` etc., ou qualquer uma com `Content-Length`) são respondidas, mas encerram a conexão: o servidor não lê o corpo para achar a requisição seguinte.
 - Se o cliente enviar muitas requisições sem ler as respostas e o buffer de envio encher, a conexão é fechada.
 - Responde a mesma página para qualquer método e caminho (`HEAD` recebe só os cabeçalhos).

@@ -24,7 +24,9 @@
 #   - Tempo limite: cada requisição completa tem que chegar em até TIMEOUT
 #     segundos (contados da conexão ou da resposta anterior), e o cliente
 #     tem TIMEOUT segundos para fechar depois de uma resposta com
-#     "Connection: close". Quem estoura o prazo é fechado. Cada thread
+#     "Connection: close". Quem estoura o prazo com uma requisição pela
+#     metade recebe "408 Request Timeout"; conexões que não mandaram nada
+#     (ou paradas entre requisições keep-alive) são fechadas em silêncio. Cada thread
 #     mantém suas conexões numa lista ordenada por prazo (a mais antiga na
 #     frente), então só precisa olhar a primeira.
 #   - Se os file descriptors acabarem (EMFILE), a thread para de escutar por
@@ -42,6 +44,7 @@
         .set SYS_CLOSE,         3
         .set SYS_MMAP,          9
         .set SYS_SOCKET,        41
+        .set SYS_SENDTO,        44
         .set SYS_SENDMSG,       46
         .set SYS_SHUTDOWN,      48
         .set SYS_BIND,          49
@@ -211,23 +214,28 @@ reuse_opt:
 rlimit:
         .quad 0, 0
 
+# Linha "Content-Length: N" para um corpo que fica entre dois rótulos,
+# calculada em tempo de montagem. O corpo vem DEPOIS deste ponto, então o
+# tamanho ainda não é conhecido aqui: o montador resolve as expressões abaixo
+# no final. Como ".if" não funciona com valores ainda desconhecidos, são
+# sempre 4 posições, com espaço no lugar dos zeros à esquerda (espaços extras
+# após ":" são válidos). Comparações valem -1 (todos os bits) quando
+# verdadeiras: servem de máscara.
+        .macro CONTENT_LENGTH start, end
+        .ascii "Content-Length: "
+        .byte ' ' + ((\end - \start >= 1000) & ('0' - ' ' + (\end - \start) / 1000))
+        .byte ' ' + ((\end - \start >= 100) & ('0' - ' ' + ((\end - \start) / 100) % 10))
+        .byte ' ' + ((\end - \start >= 10) & ('0' - ' ' + ((\end - \start) / 10) % 10))
+        .byte '0' + (\end - \start) % 10
+        .ascii "\r\n"
+        .endm
+
 # Cabeçalhos da resposta, em duas versões: a que fecha a conexão e a que a
 # mantém aberta. O corpo (HTML) é um só e vai junto no mesmo sendmsg.
         .macro HEADERS
         .ascii "HTTP/1.1 200 OK\r\n"
         .ascii "Content-Type: text/html; charset=utf-8\r\n"
-        .ascii "Content-Length: "
-        # Content-Length calculado em tempo de montagem. O corpo vem DEPOIS
-        # deste ponto, então o tamanho ainda não é conhecido aqui: o montador
-        # resolve as expressões abaixo no final. Como ".if" não funciona com
-        # valores ainda desconhecidos, são sempre 4 posições, com espaço no
-        # lugar dos zeros à esquerda (espaços extras após ":" são válidos).
-        # Comparações valem -1 (todos os bits) quando verdadeiras: servem de máscara.
-        .byte ' ' + ((body_end - body >= 1000) & ('0' - ' ' + (body_end - body) / 1000))
-        .byte ' ' + ((body_end - body >= 100) & ('0' - ' ' + ((body_end - body) / 100) % 10))
-        .byte ' ' + ((body_end - body >= 10) & ('0' - ' ' + ((body_end - body) / 10) % 10))
-        .byte '0' + (body_end - body) % 10
-        .ascii "\r\n"
+        CONTENT_LENGTH body, body_end
         .endm
 
 hdr_close:
@@ -265,6 +273,20 @@ body_end:
         .if body_end - body >= 10000
         .error "HTML maior que 9999 bytes: estenda o calculo do Content-Length"
         .endif
+
+# Resposta para quem não completa a requisição dentro do prazo
+r408:
+        .ascii "HTTP/1.1 408 Request Timeout\r\n"
+        .ascii "Content-Type: text/html; charset=utf-8\r\n"
+        CONTENT_LENGTH r408_body, r408_end
+        .ascii "Connection: close\r\n"
+        .ascii "\r\n"
+r408_body:
+        .ascii "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>408 Request Timeout</title></head>"
+        .ascii "<body><h1>408 Request Timeout</h1><p>A requisi\303\247\303\243o n\303\243o chegou completa dentro do prazo.</p></body></html>\n"
+r408_end:
+        .set R408_HDR_LEN,   r408_body - r408     # o que um HEAD recebe
+        .set R408_LEN,       r408_end - r408
 
 msg_ok:
         .ascii "Servidor HTTP em Assembly (epoll) rodando. Abra http://localhost:"
@@ -580,6 +602,48 @@ expire:
         # 1 s a mais).
         jge     event_loop                  # a mais antiga ainda está no prazo
         LIST_REMOVE
+
+        # Requisição pela metade: responde 408. Sem nenhum byte recebido
+        # (conexão ociosa, inclusive entre requisições keep-alive) ou já
+        # respondida (DRAINING): só fecha.
+        mov     r8d, dword ptr [rdi + ST_METHOD]
+        test    r8d, r8d
+        jz      expire_close
+        cmp     r8d, DRAINING
+        je      expire_close
+        mov     dword ptr [rdi + ST_METHOD], DRAINING
+
+        # sendto(client, r408, len, MSG_NOSIGNAL, NULL, 0); HEAD vai sem corpo
+        mov     edx, R408_LEN
+        cmp     r8d, METHOD_HEAD
+        jne     1f
+        mov     edx, R408_HDR_LEN
+1:
+        mov     eax, SYS_SENDTO
+        mov     rdi, r13
+        lea     rsi, [rip + r408]
+        mov     r10d, MSG_NOSIGNAL
+        xor     r8d, r8d
+        xor     r9d, r9d
+        syscall
+        test    rax, rax
+        js      expire_close
+
+        # Como nas outras respostas com "Connection: close": shutdown e mais
+        # um prazo para o cliente fechar (um close() agora, com o cliente
+        # ainda enviando, viraria RST e ele poderia nem ver o 408). Se esse
+        # prazo também estourar, a conexão volta aqui como DRAINING.
+        mov     eax, SYS_SHUTDOWN
+        mov     rdi, r13
+        mov     esi, SHUT_WR
+        syscall
+        test    rax, rax
+        js      expire_close
+        STATE_PTR rdi, r13
+        LIST_APPEND
+        jmp     expire
+
+expire_close:
         mov     eax, SYS_CLOSE
         mov     rdi, r13
         syscall
